@@ -1,0 +1,163 @@
+/// A small netcat-style TCP client and listener: relay stdin/stdout with one peer socket.
+namespace hello
+
+const BUF: u64 = 4096
+
+/// Copies stdin to `peer` until EOF, then half-closes the write side.
+pub fn pump_stdin(peer: view std.os.Fd) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(BUF)
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            std.sys.Net.shutdown_write(peer)?
+            return
+        }
+        std.sys.Net.send(peer, buf.view_of())?
+    }
+}
+
+/// Copies from `peer` to stdout until the peer closes cleanly.
+pub fn pump_stdout(peer: view std.os.Fd) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(BUF)
+    loop {
+        buf.clear()
+        let n = std.sys.Net.recv_upto(peer, mut buf, BUF)?
+        if n == 0 {
+            return
+        }
+        std.sys.Stdio.write_out(buf.view_range(0, n))?
+    }
+}
+
+/// Bidirectional relay until stdin or the socket ends; either side closing cancels the other.
+pub fn relay(move peer: std.os.Fd) needs { std.sys.Stdio, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move peer)
+    scope {
+        race {
+            { pump_stdin(peer)? },
+            { pump_stdout(peer)? },
+        }
+    }
+}
+
+pub fn connect(host: str, port: u16) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.parse_ip(host, port)?
+    let peer = std.sys.Net.connect(addr, .None)?
+    relay(move peer)?
+}
+
+pub fn listen_on(port: u16) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.unspecified(port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let peer = std.sys.Net.accept(listener)?
+    relay(move peer)?
+}
+
+/// `[-l] [HOST] PORT` — listen mode omits HOST (bind all interfaces).
+pub fn parse_args(args: [str]) -> std.Result<(bool, str, u16), str> {
+    let listen = false
+    let host = ""
+    let port_text = ""
+    for a in args {
+        if a == "-l" || a == "--listen" {
+            listen = true
+            continue
+        }
+        if a.starts_with("-") {
+            return .Err("unknown flag: $a")
+        }
+        if listen && port_text != "" {
+            return .Err("listen mode takes a single PORT")
+        }
+        if !listen && host != "" && port_text != "" {
+            return .Err("too many arguments")
+        }
+        if listen {
+            port_text = a.clone()
+        } else if host == "" {
+            host = a.clone()
+        } else {
+            port_text = a.clone()
+        }
+    }
+    if port_text == "" {
+        return .Err("PORT is required")
+    }
+    let port_u64 = try {
+        std.num.parse_u64(port_text)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid port: $port_text"),
+        std.Overflow {} => return .Err("invalid port: $port_text"),
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        return .Err("port must be 1–65535")
+    }
+    if !listen && host == "" {
+        return .Err("HOST is required in client mode")
+    }
+    .Ok((listen, host, port_u64.to_u16()))
+}
+
+pub fn usage() -> str {
+    "usage: hello [-l] [HOST] PORT\n  client:  hello 127.0.0.1 8080\n  listen:  hello -l 8080\n"
+}
+
+pub fn run(args: [str]) -> u8 needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    match parse_args(args) {
+        .Ok(pair) => {
+            let (listen, host, port) = pair
+            try {
+                if listen {
+                    listen_on(port)?
+                } else {
+                    connect(host, port)?
+                }
+                0
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("hello: $kind $path")
+                    1
+                },
+                std.Malformed { .. } => 1,
+            }
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("hello: $msg")
+            std.sys.Stdio.eprintln(usage())
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(std.os.args())
+    }
+}
+
+test "parse client args" {
+    match parse_args(["127.0.0.1", "9"]) {
+        .Ok(p) => {
+            assert p.0 == false
+            assert p.1 == "127.0.0.1"
+            assert p.2 == 9
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse listen args" {
+    match parse_args(["-l", "8080"]) {
+        .Ok(p) => {
+            assert p.0 == true
+            assert p.2 == 8080
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "rejects client without host" {
+    assert parse_args(["80"]) is .Err(_)
+}
