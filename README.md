@@ -43,4 +43,4 @@ See `AGENTS.md` for package conventions.
 
 ## License
 
-No license file yet — add one before redistributing binaries or code.
+MIT — see [LICENSE](LICENSE).
