@@ -1,11 +1,184 @@
-/// A small netcat-style TCP client and listener: relay stdin/stdout with one peer socket.
+/// A small netcat-style TCP/UDP client and listener: relay stdin/stdout with one peer.
 namespace hello
 
 const BUF: u64 = 4096
+const HEX: str = "0123456789abcdef"
+const NS_PER_SEC: u64 = 1_000_000_000
+const TOK_STDIN: u64 = 1
+const TOK_PEER: u64 = 2
+const UNIX_LISTEN_BACKLOG: i32 = 128
+const PROXY_DEFAULT_PORT: u16 = 8080
+const HTTP_HDR_END: str = "\r\n\r\n"
+
+/// stderr tracing for `-v` / `-x`.
+@derive(Copy)
+pub struct Trace {
+    verbose: bool,
+    hex: bool,
+    crlf: bool,
+}
+
+/// Parsed CLI: client or listen, TCP/UDP, timeouts, bind, scan mode.
+pub struct Config {
+    listen: bool,
+    keep: bool,
+    udp: bool,
+    verbose: bool,
+    hex: bool,
+    crlf: bool,
+    numeric: bool,
+    zero_io: bool,
+    bind_addr: str,
+    local_port: Option<u16>,
+    host: str,
+    port: u16,
+    connect_timeout_sec: Option<u64>,
+    idle_sec: Option<u64>,
+    quit_after_stdin_sec: Option<u64>,
+    unix: bool,
+    unix_path: str,
+    proxy_host: str,
+    proxy_port: Option<u16>,
+    help: bool,
+    no_stdin: bool,
+}
+
+/// Listen with redirected stdin: relay peer→stdout only (avoids instant EOF on `/dev/null`).
+pub fn skip_stdin_relay(cfg: Config) -> bool needs { std.sys.Stdio } {
+    cfg.no_stdin || (cfg.listen && !std.sys.Stdio.is_tty(0))
+}
+
+pub fn trace_msg(trace: Trace, msg: str) needs { std.sys.Stdio } {
+    if trace.verbose {
+        std.sys.Stdio.eprintln("hello: $msg")
+    }
+}
+
+pub fn nibble_hex(d: u8) -> str {
+    let ch = HEX.byte(d.to_u64())
+    let one = std.bytes.Bytes.with_capacity(1)
+    one.push_byte(ch)
+    try {
+        one.to_str()?
+    } catch {
+        std.Malformed { .. } => "0",
+    }
+}
+
+pub fn byte_hex(b: u8) -> str {
+    "${nibble_hex(b >> 4)}${nibble_hex(b & 15)}"
+}
+
+pub fn ascii_dump_byte(b: u8) -> str {
+    if b >= 32 && b < 127 {
+        let one = std.bytes.Bytes.with_capacity(1)
+        one.push_byte(b)
+        try {
+            one.to_str()?
+        } catch {
+            std.Malformed { .. } => ".",
+        }
+    } else {
+        "."
+    }
+}
+
+/// Writes a `hexdump -C` style trace of `data[0..total]` to stderr.
+pub fn hex_dump_eprint(data: [u8], total: u64) needs { std.sys.Stdio } {
+    let off = 0u64
+    while off < total {
+        let end = if off + 16 < total { off + 16 } else { total }
+        let hexs = ""
+        let ascii = ""
+        for i in off..end {
+            let b = data[i]
+            hexs.push("${byte_hex(b)} ")
+            ascii.push(ascii_dump_byte(b))
+        }
+        let cols = end - off
+        for _ in cols..16 {
+            hexs.push("   ")
+        }
+        std.sys.Stdio.eprintln("${off}  $hexs |$ascii|")
+        off = end
+    }
+}
+
+/// Expands bare `LF` to `CRLF` for wire send (`-C`).
+pub fn encode_crlf(mut out: std.bytes.Bytes, data: [u8], n: u64) {
+    for i in 0..n {
+        let b = data[i]
+        if b == 10u8 && (i == 0 || data[i - 1] != 13u8) {
+            out.push_byte(13u8)
+        }
+        out.push_byte(b)
+    }
+}
+
+/// Strips `CR` before `LF` on wire receive (`-C`).
+pub fn decode_crlf(mut out: std.bytes.Bytes, data: [u8], n: u64) {
+    let i = 0u64
+    while i < n {
+        let b = data[i]
+        if b == 13u8 && i + 1 < n && data[i + 1] == 10u8 {
+            out.push_byte(10u8)
+            i = i + 2
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+}
+
+pub fn send_wire(peer: view std.os.Fd, trace: Trace, data: [u8], mut wire: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = data.len()
+    if trace.crlf {
+        wire.clear()
+        encode_crlf(mut wire, data, n)
+        let w = wire.len()
+        std.sys.Net.send(peer, wire.view_range(0, w))?
+    } else {
+        std.sys.Net.send(peer, data)?
+    }
+}
+
+pub fn send_to_wire(sock: view std.os.Fd, addr: std.sys.SocketAddr, trace: Trace, data: [u8], mut wire: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = data.len()
+    if trace.crlf {
+        wire.clear()
+        encode_crlf(mut wire, data, n)
+        let w = wire.len()
+        let _ = std.sys.Net.send_to(sock, addr, wire.view_range(0, w))?
+    } else {
+        let _ = std.sys.Net.send_to(sock, addr, data)?
+    }
+}
+
+pub fn write_wire_stdout(trace: Trace, data: [u8], mut wire: std.bytes.Bytes) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = data.len()
+    if trace.crlf {
+        wire.clear()
+        decode_crlf(mut wire, data, n)
+        let w = wire.len()
+        std.sys.Stdio.write_out(wire.view_range(0, w))?
+    } else {
+        std.sys.Stdio.write_out(data)?
+    }
+}
+
+pub fn trace_chunk(trace: Trace, label: str, data: [u8], n: u64) needs { std.sys.Stdio } {
+    if trace.verbose {
+        std.sys.Stdio.eprintln("hello: $label $n bytes")
+    }
+    if trace.hex && n > 0 {
+        hex_dump_eprint(data, n)
+    }
+}
 
 /// Copies stdin to `peer` until EOF, then half-closes the write side.
-pub fn pump_stdin(peer: view std.os.Fd) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+pub fn pump_stdin(peer: view std.os.Fd, trace: Trace) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.with_capacity(BUF)
+    let wire = std.bytes.Bytes.with_capacity(BUF * 2)
     loop {
         buf.clear()
         let n = std.sys.Stdio.read_in(mut buf)?
@@ -13,63 +186,1196 @@ pub fn pump_stdin(peer: view std.os.Fd) needs { std.sys.Stdio, std.sys.Net } fai
             std.sys.Net.shutdown_write(peer)?
             return
         }
-        std.sys.Net.send(peer, buf.view_of())?
+        trace_chunk(trace, "sent", buf.view_range(0, n), n)
+        send_wire(peer, trace, buf.view_range(0, n), mut wire)?
     }
 }
 
 /// Copies from `peer` to stdout until the peer closes cleanly.
-pub fn pump_stdout(peer: view std.os.Fd) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+pub fn pump_stdout(peer: view std.os.Fd, trace: Trace) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.with_capacity(BUF)
+    let wire = std.bytes.Bytes.with_capacity(BUF)
     loop {
         buf.clear()
         let n = std.sys.Net.recv_upto(peer, mut buf, BUF)?
         if n == 0 {
             return
         }
-        std.sys.Stdio.write_out(buf.view_range(0, n))?
+        trace_chunk(trace, "recv", buf.view_range(0, n), n)
+        write_wire_stdout(trace, buf.view_range(0, n), mut wire)?
     }
 }
 
-/// Bidirectional relay until stdin or the socket ends; either side closing cancels the other.
-pub fn relay(move peer: std.os.Fd) needs { std.sys.Stdio, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
-    defer std.sys.Net.close_quiet(move peer)
-    scope {
-        race {
-            { pump_stdin(peer)? },
-            { pump_stdout(peer)? },
+/// Copies stdin to a connected UDP socket until EOF (no half-close).
+pub fn pump_stdin_udp(peer: view std.os.Fd, trace: Trace) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(BUF)
+    let wire = std.bytes.Bytes.with_capacity(BUF * 2)
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            return
+        }
+        trace_chunk(trace, "sent", buf.view_range(0, n), n)
+        send_wire(peer, trace, buf.view_range(0, n), mut wire)?
+    }
+}
+
+/// Sends stdin datagrams to the peer learned from the first inbound packet (UDP listen).
+pub fn pump_stdin_udp_peer(raw: i32, gate: view std.sync.Shared<std.sync.Mutex<Option<std.sys.SocketAddr>>>, trace: Trace) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(BUF)
+    let wire = std.bytes.Bytes.with_capacity(BUF * 2)
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            return
+        }
+        let payload = buf.view_range(0, n)
+        trace_chunk(trace, "sent", payload, n)
+        let dest = std.sync.Shared.with_mutex(gate, { peer => peer })
+        match dest {
+            .Some(addr) => {
+                let sock = std.os.from_raw(raw)
+                defer {
+                    let _ = std.os.into_raw(move sock)
+                }
+                send_to_wire(sock, addr, trace, payload, mut wire)?
+            },
+            .None => (),
         }
     }
 }
 
-pub fn connect(host: str, port: u16) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
-    let addr = std.sys.SocketAddr.parse_ip(host, port)?
-    let peer = std.sys.Net.connect(addr, .None)?
-    relay(move peer)?
+/// Writes inbound datagrams to stdout and records the source on first receive (UDP listen).
+pub fn pump_stdout_udp_peer(raw: i32, gate: view std.sync.Shared<std.sync.Mutex<Option<std.sys.SocketAddr>>>, trace: Trace) needs { std.sys.Stdio, std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(BUF)
+    let wire = std.bytes.Bytes.with_capacity(BUF)
+    loop {
+        buf.clear()
+        let sock = std.os.from_raw(raw)
+        defer {
+            let _ = std.os.into_raw(move sock)
+        }
+        let std.sys.DatagramInfo { addr: from, len: got } = std.sys.Net.recv_from(sock, mut buf, BUF)?
+        std.sync.Shared.with_mutex(gate, { mut peer =>
+            if peer is .None {
+                peer = .Some(from)
+            }
+        })
+        if got > 0 {
+            trace_chunk(trace, "recv", buf.view_range(0, got), got)
+            write_wire_stdout(trace, buf.view_range(0, got), mut wire)?
+        }
+    }
 }
 
-pub fn listen_on(port: u16) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
-    let addr = std.sys.SocketAddr.unspecified(port)
+/// Waits after stdin EOF (`-q`); the peer leg of `race` ends when this arm returns.
+pub fn linger_after_stdin(quit: Option<u64>) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    match quit {
+        .Some(sec) => {
+            std.tasks.sleep(std.time.seconds(sec.to_i64()))?
+        },
+        .None => (),
+    }
+}
+
+/// Bidirectional relay until stdin or the socket ends; either side closing cancels the other.
+pub fn relay(move peer: std.os.Fd, trace: Trace, quit: Option<u64>, skip_stdin: bool) needs { std.sys.Stdio, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move peer)
+    if skip_stdin {
+        pump_stdout(peer, trace)?
+        return
+    }
+    try {
+        scope {
+            race {
+                {
+                    pump_stdin(peer, trace)?
+                    linger_after_stdin(quit)?
+                },
+                { pump_stdout(peer, trace)? },
+            }
+        }
+    } catch {
+        std.tasks.Cancelled { .. } => trace_msg(trace, "session ended (peer closed)"),
+        err => fail err,
+    }
+}
+
+/// Connected UDP socket (after `connect_fd`): same `race` teardown as TCP, without `shutdown_write`.
+pub fn relay_udp(move sock: std.os.Fd, trace: Trace, quit: Option<u64>, skip_stdin: bool) needs { std.sys.Stdio, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move sock)
+    if skip_stdin {
+        pump_stdout(sock, trace)?
+        return
+    }
+    try {
+        scope {
+            race {
+                {
+                    pump_stdin_udp(sock, trace)?
+                    linger_after_stdin(quit)?
+                },
+                { pump_stdout(sock, trace)? },
+            }
+        }
+    } catch {
+        std.tasks.Cancelled { .. } => trace_msg(trace, "session ended (peer closed)"),
+        err => fail err,
+    }
+}
+
+/// Bound UDP socket: reply to whoever spoke first (classic `nc -u -l`).
+pub fn relay_udp_listen(move sock: std.os.Fd, gate: view std.sync.Shared<std.sync.Mutex<Option<std.sys.SocketAddr>>>, trace: Trace, quit: Option<u64>, skip_stdin: bool) -> std.os.Fd needs { std.sys.Stdio, std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let raw = std.os.into_raw(move sock)
+    if skip_stdin {
+        pump_stdout_udp_peer(raw, gate, trace)?
+        return std.os.from_raw(raw)
+    }
+    try {
+        scope {
+            race {
+                {
+                    pump_stdin_udp_peer(raw, gate, trace)?
+                    linger_after_stdin(quit)?
+                },
+                { pump_stdout_udp_peer(raw, gate, trace)? },
+            }
+        }
+    } catch {
+        std.tasks.Cancelled { .. } => trace_msg(trace, "session ended (peer closed)"),
+        err => fail err,
+    }
+    std.os.from_raw(raw)
+}
+
+/// Bound UDP socket with `-i`: poll stdin and socket; reply via `send_to` once peer is known.
+pub fn relay_udp_listen_idle(move sock: std.os.Fd, gate: view std.sync.Shared<std.sync.Mutex<Option<std.sys.SocketAddr>>>, trace: Trace, idle_sec: u64, quit: Option<u64>, skip_stdin: bool) -> std.os.Fd needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let raw = std.os.into_raw(move sock)
+
+    if skip_stdin {
+        let poller = std.sys.Poll.open()?
+        let tok_peer = std.sys.Token { raw: TOK_PEER }
+        let readable = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+        {
+            let s = std.os.from_raw(raw)
+            defer {
+                let _ = std.os.into_raw(move s)
+            }
+            std.sys.Poll.register_fd(mut poller, s.borrow(), tok_peer, readable)?
+        }
+        let events = std.Vec<std.sys.PollEvent>.with_capacity(8)
+        let buf = std.bytes.Bytes.with_capacity(BUF)
+        let wire = std.bytes.Bytes.with_capacity(BUF)
+        loop {
+            let timeout: Option<u64> = .Some(secs_to_ns(idle_sec))
+            let ready = std.sys.Poll.wait(mut poller, mut events, timeout)?
+            if ready == 0 {
+                trace_msg(trace, "idle timeout (${idle_sec}s)")
+                break
+            }
+            for i in 0..ready {
+                let ev = events[i]
+                if ev.token.raw == TOK_PEER && (ev.readable || ev.hangup || ev.error) {
+                    buf.clear()
+                    let s = std.os.from_raw(raw)
+                    defer {
+                        let _ = std.os.into_raw(move s)
+                    }
+                    let info = std.sys.Net.recv_from(s, mut buf, BUF)?
+                    let got = info.len
+                    std.sync.Shared.with_mutex(gate, { mut peer =>
+                        if peer is .None {
+                            peer = .Some(info.addr)
+                        }
+                    })
+                    if got > 0 {
+                        trace_chunk(trace, "recv", buf.view_range(0, got), got)
+                        write_wire_stdout(trace, buf.view_range(0, got), mut wire)?
+                    }
+                }
+            }
+        }
+        std.sys.Poll.close(mut poller)?
+        return std.os.from_raw(raw)
+    }
+
+    let stdin_owned = std.os.from_raw(0)
+    defer {
+        let _ = std.os.into_raw(move stdin_owned)
+    }
+    std.sys.Net.set_nonblocking(stdin_owned, true)?
+
+    let poller = std.sys.Poll.open()?
+
+    let tok_in = std.sys.Token { raw: TOK_STDIN }
+    let tok_peer = std.sys.Token { raw: TOK_PEER }
+    let readable = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    std.sys.Poll.register_fd(mut poller, stdin_owned.borrow(), tok_in, readable)?
+    {
+        let s = std.os.from_raw(raw)
+        defer {
+            let _ = std.os.into_raw(move s)
+        }
+        std.sys.Poll.register_fd(mut poller, s.borrow(), tok_peer, readable)?
+    }
+
+    let events = std.Vec<std.sys.PollEvent>.with_capacity(8)
+    let buf = std.bytes.Bytes.with_capacity(BUF)
+    let wire = std.bytes.Bytes.with_capacity(BUF * 2)
+    let stdin_eof = false
+    let stdin_registered = true
+    let quit_deadline_ns: Option<u64> = .None
+
+    loop {
+        if stdin_eof {
+            match quit_deadline_ns {
+                .Some(deadline) => {
+                    if std.perf.now_ns() >= deadline {
+                        trace_msg(trace, "quit after stdin EOF")
+                        break
+                    }
+                },
+                .None => (),
+            }
+        }
+
+        let timeout = next_wait_ns(idle_sec, if stdin_eof { quit_deadline_ns } else { .None })
+        let ready = std.sys.Poll.wait(mut poller, mut events, timeout)?
+        if ready == 0 {
+            trace_msg(trace, "idle timeout (${idle_sec}s)")
+            break
+        }
+
+        for i in 0..ready {
+            let ev = events[i]
+            if ev.token.raw == TOK_STDIN && !stdin_eof && (ev.readable || ev.hangup) {
+                buf.clear()
+                let n = try {
+                    std.sys.Stdio.read_in_max(mut buf, BUF)?
+                } catch {
+                    std.sys.IoError { path, kind: .WouldBlock } => 0u64,
+                    err => fail err,
+                }
+                if n == 0 {
+                    stdin_eof = true
+                    if stdin_registered {
+                        std.sys.Poll.deregister(mut poller, stdin_owned.borrow().raw_fd())?
+                        stdin_registered = false
+                    }
+                    match quit {
+                        .Some(sec) => quit_deadline_ns = .Some(std.perf.now_ns() + secs_to_ns(sec)),
+                        .None => (),
+                    }
+                } else {
+                    let payload = buf.view_range(0, n)
+                    trace_chunk(trace, "sent", payload, n)
+                    let dest = std.sync.Shared.with_mutex(gate, { peer => peer })
+                    match dest {
+                        .Some(addr) => {
+                            let s = std.os.from_raw(raw)
+                            defer {
+                                let _ = std.os.into_raw(move s)
+                            }
+                            send_to_wire(s, addr, trace, payload, mut wire)?
+                        },
+                        .None => (),
+                    }
+                }
+            } else if ev.token.raw == TOK_PEER && (ev.readable || ev.hangup || ev.error) {
+                buf.clear()
+                let s = std.os.from_raw(raw)
+                defer {
+                    let _ = std.os.into_raw(move s)
+                }
+                let info = std.sys.Net.recv_from(s, mut buf, BUF)?
+                let got = info.len
+                std.sync.Shared.with_mutex(gate, { mut peer =>
+                    if peer is .None {
+                        peer = .Some(info.addr)
+                    }
+                })
+                if got > 0 {
+                    trace_chunk(trace, "recv", buf.view_range(0, got), got)
+                    write_wire_stdout(trace, buf.view_range(0, got), mut wire)?
+                }
+            }
+        }
+    }
+    std.sys.Poll.close(mut poller)?
+    std.os.from_raw(raw)
+}
+
+pub fn lookup_host_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { std.Malformed, std.sys.DnsError } {
+    let ips = std.sys.Dns.resolve(host)?
+    let addrs = std.sys.SocketAddr.from_dns(ips, port)?
+    if addrs.len() == 0 {
+        fail std.Malformed { at: 0 }
+    }
+    addrs
+}
+
+/// Listen or client local bind address (`-s`); empty bind → all interfaces / any local.
+pub fn socket_bind_addr(bind: str, port: u16) -> std.sys.SocketAddr fails { std.Malformed } {
+    if bind == "" {
+        std.sys.SocketAddr.unspecified(port)
+    } else {
+        std.sys.SocketAddr.parse_ip(bind, port)?
+    }
+}
+
+/// Optional local endpoint before dial (`-s` / `-p` on client); port `0` lets the OS choose.
+pub fn local_endpoint(bind: str, local_port: Option<u16>) -> Option<std.sys.SocketAddr> fails { std.Malformed } {
+    if bind == "" && local_port is .None {
+        .None
+    } else {
+        let port = match local_port {
+            .Some(p) => p,
+            .None => 0,
+        }
+        let ip = if bind == "" {
+            "0.0.0.0"
+        } else {
+            bind
+        }
+        .Some(std.sys.SocketAddr.parse_ip(ip, port)?)
+    }
+}
+
+/// Literal IP first; otherwise `std.sys.Dns` unless `-n` (IPs only).
+pub fn resolve_for_host(numeric: bool, host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { std.Malformed, std.sys.DnsError } {
+    if numeric {
+        let addr = std.sys.SocketAddr.parse_ip(host, port)?
+        let out = Vec.with_capacity(1)
+        out.push(addr)
+        out
+    } else {
+        resolve_socket_addrs(host, port)?
+    }
+}
+
+/// Literal IP first; otherwise `std.sys.Dns` (resolver order preserved).
+pub fn resolve_socket_addrs(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { std.Malformed, std.sys.DnsError } {
+    let literal: Option<std.sys.SocketAddr> = try {
+        .Some(std.sys.SocketAddr.parse_ip(host, port)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match literal {
+        .Some(addr) => {
+            let out = Vec.with_capacity(1)
+            out.push(addr)
+            out
+        },
+        .None => lookup_host_addrs(host, port)?,
+    }
+}
+
+pub fn connect_timeout_spec(sec: Option<u64>) -> Option<std.os.Timespec> {
+    match sec {
+        .Some(s) => .Some(std.os.Timespec { sec: s.to_i64(), nsec: 0 }),
+        .None => .None,
+    }
+}
+
+pub fn secs_to_ns(sec: u64) -> u64 {
+    sec * NS_PER_SEC
+}
+
+/// Next `Poll.wait` duration: min(idle, time left on `-q` after stdin EOF).
+pub fn next_wait_ns(idle_sec: u64, quit_deadline_ns: Option<u64>) -> Option<u64> {
+    let idle = secs_to_ns(idle_sec)
+    match quit_deadline_ns {
+        .Some(deadline) => {
+            let now = std.perf.now_ns()
+            if now >= deadline {
+                .Some(0)
+            } else {
+                let left = deadline - now
+                if left < idle {
+                    .Some(left)
+                } else {
+                    .Some(idle)
+                }
+            }
+        },
+        .None => .Some(idle),
+    }
+}
+
+/// Waits for a non-blocking `connect_fd` to finish (`-w` with local bind).
+pub fn wait_tcp_connect(sock: view std.os.Fd, timeout_sec: Option<u64>) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    let tok = std.sys.Token { raw: 1 }
+    let writable = std.sys.Interest.of(std.sys.InterestFlag.Writable)
+    std.sys.Poll.register_fd(mut poller, sock.borrow(), tok, writable)?
+    let events = std.Vec.with_capacity(4)
+    let timeout_ns: Option<u64> = match timeout_sec {
+        .Some(s) => .Some(secs_to_ns(s)),
+        .None => .None,
+    }
+    let ready = std.sys.Poll.wait(mut poller, mut events, timeout_ns)?
+    if ready == 0 {
+        fail std.sys.io(std.sys.IoKind.TimedOut, "connect")
+    }
+    std.sys.Net.connect_finish(sock)?
+}
+
+/// Returns whether the dial is still in progress (`EINPROGRESS` / `WouldBlock`).
+pub fn connect_fd_nonblocking_start(sock: view std.os.Fd, remote: std.sys.SocketAddr) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    try {
+        std.sys.Net.connect_fd(sock, remote)?
+        false
+    } catch {
+        std.sys.IoError { path, kind: .WouldBlock } => true,
+        std.sys.IoError { path, kind: .Other { code } } => {
+            if code == std.os.EINPROGRESS {
+                true
+            } else {
+                fail std.sys.IoError { path, kind: .Other { code } }
+            }
+        },
+        err => fail err,
+    }
+}
+
+pub fn restore_blocking(sock: view std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(sock, false)?
+}
+
+/// TCP stream dial; uses `Net.connect` unless a local bind forces `socket` + `connect_fd`.
+pub fn tcp_dial(remote: std.sys.SocketAddr, local: Option<std.sys.SocketAddr>, connect_timeout_sec: Option<u64>) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    match local {
+        .None => {
+            let timeout = connect_timeout_spec(connect_timeout_sec)
+            std.sys.Net.connect(remote, timeout)?
+        },
+        .Some(l) => {
+            let s = std.sys.Net.socket(std.sys.SocketAddr.family(remote), std.sys.SockKind.Stream)?
+            errdefer std.sys.Net.close_quiet(move s)
+            std.sys.Net.bind(s, l)?
+            match connect_timeout_sec {
+                .None => {
+                    std.sys.Net.connect_fd(s, remote)?
+                    s
+                },
+                .Some(_) => {
+                    std.sys.Net.set_nonblocking(s, true)?
+                    if connect_fd_nonblocking_start(s, remote)? {
+                        wait_tcp_connect(s, connect_timeout_sec)?
+                    }
+                    restore_blocking(s)?
+                    s
+                },
+            }
+        },
+    }
+}
+
+/// Bidirectional relay with `-i` idle timeout (`Poll` on stdin and peer).
+priv fn relay_idle(move peer: std.os.Fd, trace: Trace, idle_sec: u64, quit: Option<u64>, tcp_half_close: bool, skip_stdin: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move peer)
+    if skip_stdin {
+        std.sys.Net.set_nonblocking(peer, true)?
+        defer restore_blocking(peer)?
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let tok_peer = std.sys.Token { raw: TOK_PEER }
+        let readable = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+        std.sys.Poll.register_fd(mut poller, peer.borrow(), tok_peer, readable)?
+        let events = std.Vec.with_capacity(8)
+        let buf = std.bytes.Bytes.with_capacity(BUF)
+        let wire = std.bytes.Bytes.with_capacity(BUF)
+        loop {
+            let timeout = next_wait_ns(idle_sec, .None)
+            let ready = std.sys.Poll.wait(mut poller, mut events, timeout)?
+            if ready == 0 {
+                trace_msg(trace, "idle timeout (${idle_sec}s)")
+                return
+            }
+            for i in 0..ready {
+                let ev = events[i]
+                if ev.token.raw == TOK_PEER && (ev.readable || ev.hangup || ev.error) {
+                    buf.clear()
+                    let n = std.sys.Net.recv_upto(peer, mut buf, BUF)?
+                    if n == 0 {
+                        trace_msg(trace, "session ended (peer closed)")
+                        return
+                    }
+                    trace_chunk(trace, "recv", buf.view_range(0, n), n)
+                    write_wire_stdout(trace, buf.view_range(0, n), mut wire)?
+                }
+            }
+        }
+    }
+    std.sys.Net.set_nonblocking(peer, true)?
+    defer restore_blocking(peer)?
+
+    let stdin_owned = std.os.from_raw(0)
+    defer {
+        let _ = std.os.into_raw(move stdin_owned)
+    }
+    std.sys.Net.set_nonblocking(stdin_owned, true)?
+
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+
+    let tok_in = std.sys.Token { raw: TOK_STDIN }
+    let tok_peer = std.sys.Token { raw: TOK_PEER }
+    let readable = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    std.sys.Poll.register_fd(mut poller, stdin_owned.borrow(), tok_in, readable)?
+    std.sys.Poll.register_fd(mut poller, peer.borrow(), tok_peer, readable)?
+
+    let events = std.Vec.with_capacity(8)
+    let buf = std.bytes.Bytes.with_capacity(BUF)
+    let wire = std.bytes.Bytes.with_capacity(BUF * 2)
+    let stdin_eof = false
+    let stdin_registered = true
+    let quit_deadline_ns: Option<u64> = .None
+
+    loop {
+        if stdin_eof {
+            match quit_deadline_ns {
+                .Some(deadline) => {
+                    if std.perf.now_ns() >= deadline {
+                        trace_msg(trace, "quit after stdin EOF")
+                        return
+                    }
+                },
+                .None => (),
+            }
+        }
+
+        let timeout = next_wait_ns(idle_sec, if stdin_eof { quit_deadline_ns } else { .None })
+        let ready = std.sys.Poll.wait(mut poller, mut events, timeout)?
+        if ready == 0 {
+            trace_msg(trace, "idle timeout (${idle_sec}s)")
+            return
+        }
+
+        for i in 0..ready {
+            let ev = events[i]
+            if ev.token.raw == TOK_STDIN && !stdin_eof && (ev.readable || ev.hangup) {
+                buf.clear()
+                let n = try {
+                    std.sys.Stdio.read_in_max(mut buf, BUF)?
+                } catch {
+                    std.sys.IoError { path, kind: .WouldBlock } => 0u64,
+                    err => fail err,
+                }
+                if n == 0 {
+                    stdin_eof = true
+                    if stdin_registered {
+                        std.sys.Poll.deregister(mut poller, stdin_owned.borrow().raw_fd())?
+                        stdin_registered = false
+                    }
+                    if tcp_half_close {
+                        std.sys.Net.shutdown_write(peer)?
+                    }
+                    match quit {
+                        .Some(sec) => quit_deadline_ns = .Some(std.perf.now_ns() + secs_to_ns(sec)),
+                        .None => (),
+                    }
+                } else {
+                    let payload = buf.view_range(0, n)
+                    trace_chunk(trace, "sent", payload, n)
+                    send_wire(peer, trace, payload, mut wire)?
+                }
+            } else if ev.token.raw == TOK_PEER && (ev.readable || ev.hangup || ev.error) {
+                buf.clear()
+                let n = std.sys.Net.recv_upto(peer, mut buf, BUF)?
+                if n == 0 {
+                    trace_msg(trace, "session ended (peer closed)")
+                    return
+                }
+                trace_chunk(trace, "recv", buf.view_range(0, n), n)
+                write_wire_stdout(trace, buf.view_range(0, n), mut wire)?
+            }
+        }
+    }
+}
+
+/// Session relay; uses `relay_idle` when `-i` is set.
+pub fn relay_timed(move peer: std.os.Fd, trace: Trace, cfg: Config) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let skip_stdin = skip_stdin_relay(cfg)
+    match cfg.idle_sec {
+        .Some(idle) => relay_idle(move peer, trace, idle, cfg.quit_after_stdin_sec, true, skip_stdin)?,
+        .None => relay(move peer, trace, cfg.quit_after_stdin_sec, skip_stdin)?,
+    }
+}
+
+/// `host:port` or `host` (default 8080) for `-X` / `--proxy`.
+pub fn parse_host_port(text: str, default_port: u16) -> std.Result<(str, u16), str> {
+    let pair = try {
+        std.text.rsplit_once(text, ":")?
+    } catch {
+        std.NotFound {} => {
+            if text == "" {
+                return .Err("empty proxy address")
+            }
+            return .Ok((text.clone(), default_port))
+        },
+    }
+    let host = pair.before.trim()
+    let port_text = pair.after.trim()
+    if host == "" {
+        return .Err("invalid address: $text")
+    }
+    let port_u64 = try {
+        std.num.parse_u64(port_text)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid port in: $text"),
+        std.Overflow {} => return .Err("invalid port in: $text"),
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        return .Err("port must be 1–65535 in: $text")
+    }
+    .Ok((host, port_u64.to_u16()))
+}
+
+pub fn buffer_has_header_end(buf: view std.bytes.Bytes) -> bool {
+    let hay = buf.view_of()
+    let n = buf.len()
+    if n < 4 {
+        false
+    } else {
+        let needle = std.bytes.of_str(HTTP_HDR_END)
+        let at = std.bytes.find(hay, 0, n, needle)
+        at < n
+    }
+}
+
+/// Read proxy response through the blank line after headers; requires HTTP `200`.
+pub fn read_http_proxy_headers(peer: view std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    loop {
+        let n = std.sys.Net.recv_upto(peer, mut buf, BUF)?
+        if n == 0 {
+            fail std.sys.io(std.sys.IoKind.Invalid, "proxy")
+        }
+        if buffer_has_header_end(buf) {
+            break
+        }
+        if buf.len() >= 8192 {
+            fail std.Malformed { at: 0 }
+        }
+    }
+    let head = try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail std.Malformed { at: 0 },
+    }
+    if !head.starts_with("HTTP/1.") {
+        fail std.Malformed { at: 0 }
+    }
+    let line_end = try {
+        std.text.split_once(head, "\r\n")?.before
+    } catch {
+        std.NotFound {} => fail std.Malformed { at: 0 },
+    }
+    if !std.text.contains(line_end, " 200 ") {
+        fail std.sys.io(std.sys.IoKind.Invalid, "proxy: $line_end")
+    }
+}
+
+pub fn http_connect_tunnel(peer: view std.os.Fd, host: str, port: u16) needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let req = "CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+    let raw = std.bytes.of_str(req)
+    std.sys.Net.send(peer, raw)?
+    read_http_proxy_headers(peer)?
+}
+
+/// TCP stream via HTTP `CONNECT` to `cfg.host`:`cfg.port`.
+pub fn connect_via_proxy(cfg: Config, trace: Trace) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.sys.DnsError } {
+    let proxy_port = match cfg.proxy_port {
+        .Some(p) => p,
+        .None => PROXY_DEFAULT_PORT,
+    }
+    let proxy_addrs = resolve_for_host(cfg.numeric, cfg.proxy_host, proxy_port)?
+    let local = local_endpoint(cfg.bind_addr, cfg.local_port)?
+    trace_msg(trace, "proxy CONNECT ${cfg.host}:${cfg.port} via ${cfg.proxy_host}:${proxy_port}")
+    let last: Option<std.sys.IoError> = .None
+    for i in 0..proxy_addrs.len() {
+        let paddr = proxy_addrs[i]
+        trace_msg(trace, "proxy dial ${std.sys.SocketAddr.text(paddr)}")
+        let tunnel: Option<std.os.Fd> = try {
+            let s = tcp_dial(paddr, local, cfg.connect_timeout_sec)?
+            errdefer std.sys.Net.close_quiet(move s)
+            http_connect_tunnel(s, cfg.host, cfg.port)?
+            .Some(s)
+        } catch {
+            std.sys.IoError { path, kind } => {
+                last = .Some(std.sys.IoError { path, kind })
+                .None
+            },
+            std.Malformed { .. } => {
+                last = .Some(std.sys.io(std.sys.IoKind.Invalid, "proxy"))
+                .None
+            },
+        }
+        match tunnel {
+            .Some(stream) => {
+                if cfg.zero_io {
+                    trace_msg(trace, "open via proxy")
+                    std.sys.Net.close_quiet(move stream)
+                    return
+                }
+                trace_msg(trace, "tunnel open")
+                relay_timed(move stream, trace, cfg)?
+                return
+            },
+            .None => continue,
+        }
+    }
+    match last {
+        .Some(err) => fail err,
+        .None => fail std.sys.io(std.sys.IoKind.Invalid, cfg.proxy_host),
+    }
+}
+
+pub fn unix_client(cfg: Config, trace: Trace) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    trace_msg(trace, "unix connect ${cfg.unix_path}")
+    let peer = std.sys.Unix.connect(cfg.unix_path)?
+    if cfg.zero_io {
+        trace_msg(trace, "open")
+        std.sys.Net.close_quiet(move peer)
+        return
+    }
+    trace_msg(trace, "connected")
+    relay_timed(move peer, trace, cfg)?
+}
+
+pub fn unix_listen_on(cfg: Config, trace: Trace) needs { std.sys.Unix, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Unix.listen(cfg.unix_path, UNIX_LISTEN_BACKLOG)?
+    defer std.sys.Net.close_quiet(move listener)
+    trace_msg(trace, "listening on unix:${cfg.unix_path}")
+    loop {
+        let peer = std.sys.Unix.accept(listener)?
+        trace_msg(trace, "accepted unix connection")
+        try {
+            relay_timed(move peer, trace, cfg)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if cfg.keep {
+                    std.sys.Stdio.eprintln("hello: session: $kind $path")
+                } else {
+                    fail std.sys.IoError { path, kind }
+                }
+            },
+        }
+        if !cfg.keep {
+            break
+        }
+    }
+}
+
+/// Dials `host`:`port`, trying each resolved address until one connects.
+pub fn connect(cfg: Config, trace: Trace) needs { std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.sys.DnsError } {
+    let addrs = resolve_for_host(cfg.numeric, cfg.host, cfg.port)?
+    let local = local_endpoint(cfg.bind_addr, cfg.local_port)?
+    trace_msg(trace, "connecting to ${cfg.host}:${cfg.port} (${addrs.len()} address(es))")
+    let last: Option<std.sys.IoError> = .None
+    for i in 0..addrs.len() {
+        let addr = addrs[i]
+        trace_msg(trace, "try ${std.sys.SocketAddr.text(addr)}")
+        let peer: Option<std.os.Fd> = try {
+            .Some(tcp_dial(addr, local, cfg.connect_timeout_sec)?)
+        } catch {
+            std.sys.IoError { path, kind } => {
+                last = .Some(std.sys.IoError { path, kind })
+                .None
+            },
+        }
+        match peer {
+            .Some(client) => {
+                if cfg.zero_io {
+                    trace_msg(trace, "open")
+                } else {
+                    trace_msg(trace, "connected")
+                }
+                if cfg.zero_io {
+                    std.sys.Net.close_quiet(move client)
+                    return
+                }
+                relay_timed(move client, trace, cfg)?
+                return
+            },
+            .None => continue,
+        }
+    }
+    match last {
+        .Some(err) => fail err,
+        .None => fail std.sys.io(std.sys.IoKind.Invalid, cfg.host),
+    }
+}
+
+pub fn listen_on(cfg: Config, trace: Trace) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let addr = socket_bind_addr(cfg.bind_addr, cfg.port)?
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
-    let peer = std.sys.Net.accept(listener)?
-    relay(move peer)?
+    trace_msg(trace, "listening on ${std.sys.SocketAddr.text(addr)} tcp")
+    loop {
+        let peer = std.sys.Net.accept(listener)?
+        trace_msg(trace, "accepted connection")
+        try {
+            relay_timed(move peer, trace, cfg)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if cfg.keep {
+                    std.sys.Stdio.eprintln("hello: session: $kind $path")
+                } else {
+                    fail std.sys.IoError { path, kind }
+                }
+            },
+        }
+        if !cfg.keep {
+            break
+        }
+    }
 }
 
-/// `[-l] [HOST] PORT` — listen mode omits HOST (bind all interfaces).
-pub fn parse_args(args: [str]) -> std.Result<(bool, str, u16), str> {
+/// `connect_fd` on UDP (no handshake); tries each resolved address.
+pub fn udp_connect(cfg: Config, trace: Trace) needs { std.sys.Dns, std.sys.Net, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.sys.DnsError } {
+    let addrs = resolve_for_host(cfg.numeric, cfg.host, cfg.port)?
+    let local = local_endpoint(cfg.bind_addr, cfg.local_port)?
+    trace_msg(trace, "udp to ${cfg.host}:${cfg.port} (${addrs.len()} address(es))")
+    let last: Option<std.sys.IoError> = .None
+    for i in 0..addrs.len() {
+        let addr = addrs[i]
+        let sock: Option<std.os.Fd> = try {
+            let s = std.sys.Net.socket(std.sys.SocketAddr.family(addr), std.sys.SockKind.Datagram)?
+            errdefer std.sys.Net.close_quiet(move s)
+            if local is .Some(l) {
+                std.sys.Net.bind(s, l)?
+            }
+            std.sys.Net.connect_fd(s, addr)?
+            .Some(s)
+        } catch {
+            std.sys.IoError { path, kind } => {
+                last = .Some(std.sys.IoError { path, kind })
+                .None
+            },
+        }
+        match sock {
+            .Some(fd) => {
+                if cfg.zero_io {
+                    trace_msg(trace, "open udp")
+                } else {
+                    trace_msg(trace, "connected udp ${std.sys.SocketAddr.text(addr)}")
+                }
+                if cfg.zero_io {
+                    std.sys.Net.close_quiet(move fd)
+                    return
+                }
+                let skip_stdin = skip_stdin_relay(cfg)
+                match cfg.idle_sec {
+                    .Some(idle) => relay_idle(move fd, trace, idle, cfg.quit_after_stdin_sec, false, skip_stdin)?,
+                    .None => relay_udp(move fd, trace, cfg.quit_after_stdin_sec, skip_stdin)?,
+                }
+                return
+            },
+            .None => continue,
+        }
+    }
+    match last {
+        .Some(err) => fail err,
+        .None => fail std.sys.io(std.sys.IoKind.Invalid, cfg.host),
+    }
+}
+
+pub fn udp_bind_listen(bind: str, port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let addr = socket_bind_addr(bind, port)?
+    let sock_fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
+    errdefer std.sys.Net.close_quiet(move sock_fd)
+    std.sys.Net.bind(sock_fd, addr)?
+    std.os.into_raw(move sock_fd)
+}
+
+pub fn udp_peer_known(gate: view std.sync.Shared<std.sync.Mutex<Option<std.sys.SocketAddr>>>) -> bool {
+    std.sync.Shared.with_mutex(gate, { peer => peer is .Some })
+}
+
+/// After `-i` with no stdin relay: do not `-k` loop forever waiting for a first datagram.
+pub fn udp_listen_stop_after_idle_no_peer(cfg: Config, had_peer: bool, skip_stdin: bool) -> bool {
+    if had_peer { return false }
+    if cfg.idle_sec is .None { return false }
+    if !cfg.keep { return false }
+    skip_stdin
+}
+
+pub fn udp_listen_on(cfg: Config, trace: Trace) needs { std.sys.Net, std.sys.Stdio, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let raw = udp_bind_listen(cfg.bind_addr, cfg.port)?
+    defer close_raw_udp(raw)
+    let bound = socket_bind_addr(cfg.bind_addr, cfg.port)?
+    trace_msg(trace, "listening on ${std.sys.SocketAddr.text(bound)} udp")
+    loop {
+        let gate = std.sync.Shared.new_mutex(Option<std.sys.SocketAddr>.None)
+        try {
+            relay_udp_listen_raw(raw, gate, trace, cfg.quit_after_stdin_sec, cfg.idle_sec, skip_stdin_relay(cfg))?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                if cfg.keep {
+                    std.sys.Stdio.eprintln("hello: session: $kind $path")
+                } else {
+                    std.sync.Shared.release_mutex(move gate)
+                    fail std.sys.IoError { path, kind }
+                }
+            },
+        }
+        let had_peer = udp_peer_known(gate)
+        let skip_stdin = skip_stdin_relay(cfg)
+        let stop_idle = udp_listen_stop_after_idle_no_peer(cfg, had_peer, skip_stdin)
+        std.sync.Shared.release_mutex(move gate)
+        if !cfg.keep {
+            break
+        }
+        if stop_idle {
+            break
+        }
+    }
+}
+
+pub fn close_raw_udp(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn relay_udp_listen_raw(raw: i32, gate: view std.sync.Shared<std.sync.Mutex<Option<std.sys.SocketAddr>>>, trace: Trace, quit: Option<u64>, idle_sec: Option<u64>, skip_stdin: bool) needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let sock = std.os.from_raw(raw)
+    let held = match idle_sec {
+        .Some(idle) => relay_udp_listen_idle(sock, gate, trace, idle, quit, skip_stdin)?,
+        .None => relay_udp_listen(sock, gate, trace, quit, skip_stdin)?,
+    }
+    let _ = std.os.into_raw(move held)
+}
+
+pub fn parse_timeout(text: str) -> std.Result<u64, str> {
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid timeout: $text"),
+        std.Overflow {} => return .Err("invalid timeout: $text"),
+    }
+    if n == 0 {
+        .Err("timeout must be at least 1 second")
+    } else {
+        .Ok(n)
+    }
+}
+
+pub fn parse_delay(text: str) -> std.Result<u64, str> {
+    let n = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => return .Err("invalid delay: $text"),
+        std.Overflow {} => return .Err("invalid delay: $text"),
+    }
+    .Ok(n)
+}
+
+/// `[-l] [-k] [-u] [-n] [-z] [-v] [-x] [-s ADDR] [-p PORT] [-w SEC] [-i SEC] [HOST] PORT`
+pub fn parse_args(args: [str]) -> std.Result<Config, str> {
     let listen = false
+    let keep = false
+    let udp = false
+    let verbose = false
+    let hex = false
+    let crlf = false
+    let numeric = false
+    let zero_io = false
+    let bind_addr = ""
+    let local_port: Option<u16> = .None
+    let timeout_sec: Option<u64> = .None
+    let idle_sec: Option<u64> = .None
+    let quit_sec: Option<u64> = .None
+    let unix = false
+    let unix_path = ""
+    let proxy_host = ""
+    let proxy_port: Option<u16> = .None
+    let help = false
+    let no_stdin = false
     let host = ""
     let port_text = ""
-    for a in args {
+    let i = 0u64
+    loop {
+        if i >= args.len() {
+            break
+        }
+        let a = args[i]
         if a == "-l" || a == "--listen" {
             listen = true
+            i = i + 1
+            continue
+        }
+        if a == "-k" || a == "--keep-open" {
+            keep = true
+            i = i + 1
+            continue
+        }
+        if a == "-u" || a == "--udp" {
+            udp = true
+            i = i + 1
+            continue
+        }
+        if a == "-v" || a == "--verbose" {
+            verbose = true
+            i = i + 1
+            continue
+        }
+        if a == "-x" || a == "--hex" {
+            hex = true
+            i = i + 1
+            continue
+        }
+        if a == "-C" || a == "--crlf" {
+            crlf = true
+            i = i + 1
+            continue
+        }
+        if a == "-h" || a == "--help" {
+            help = true
+            i = i + 1
+            continue
+        }
+        if a == "-D" || a == "--no-stdin" {
+            no_stdin = true
+            i = i + 1
+            continue
+        }
+        if a == "-U" || a == "--unix" {
+            unix = true
+            i = i + 1
+            if i < args.len() && !args[i].starts_with("-") {
+                unix_path = args[i].clone()
+                i = i + 1
+            }
+            continue
+        }
+        if a == "-X" || a == "--proxy" {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("missing value for $a")
+            }
+            match parse_host_port(args[i], PROXY_DEFAULT_PORT) {
+                .Ok((h, p)) => {
+                    proxy_host = h
+                    proxy_port = .Some(p)
+                },
+                .Err(msg) => return .Err(msg),
+            }
+            i = i + 1
+            continue
+        }
+        if a == "-n" || a == "--numeric" {
+            numeric = true
+            i = i + 1
+            continue
+        }
+        if a == "-z" || a == "--scan" {
+            zero_io = true
+            i = i + 1
+            continue
+        }
+        if a == "-s" || a == "--bind" || a == "--source" {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("missing value for $a")
+            }
+            bind_addr = args[i].clone()
+            i = i + 1
+            continue
+        }
+        if a == "-p" || a == "--source-port" {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("missing value for $a")
+            }
+            let p = try {
+                std.num.parse_u64(args[i])?
+            } catch {
+                std.Malformed { .. } => return .Err("invalid port: ${args[i]}"),
+                std.Overflow {} => return .Err("invalid port: ${args[i]}"),
+            }
+            if p == 0 || p > 65535 {
+                return .Err("source port must be 1–65535")
+            }
+            local_port = .Some(p.to_u16())
+            i = i + 1
+            continue
+        }
+        if a == "-i" || a == "--idle-timeout" {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("missing value for $a")
+            }
+            match parse_timeout(args[i]) {
+                .Ok(t) => idle_sec = .Some(t),
+                .Err(msg) => return .Err(msg),
+            }
+            i = i + 1
+            continue
+        }
+        if a == "-q" || a == "--delay" {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("missing value for $a")
+            }
+            match parse_delay(args[i]) {
+                .Ok(t) => quit_sec = .Some(t),
+                .Err(msg) => return .Err(msg),
+            }
+            i = i + 1
+            continue
+        }
+        if a.starts_with("-") && !a.starts_with("--") && a.len() > 2 {
+            for j in 1..a.len() {
+                let c = a.byte(j)
+                if c == 'l' {
+                    listen = true
+                } else if c == 'k' {
+                    keep = true
+                } else if c == 'u' {
+                    udp = true
+                } else if c == 'v' {
+                    verbose = true
+                } else if c == 'x' {
+                    hex = true
+                } else if c == 'C' {
+                    crlf = true
+                } else if c == 'U' {
+                    unix = true
+                } else if c == 'D' {
+                    no_stdin = true
+                } else if c == 'n' {
+                    numeric = true
+                } else if c == 'z' {
+                    zero_io = true
+                } else {
+                    return .Err("unknown flag: $a")
+                }
+            }
+            i = i + 1
+            continue
+        }
+        if a == "-w" || a == "--connect-timeout" {
+            i = i + 1
+            if i >= args.len() {
+                return .Err("missing value for $a")
+            }
+            match parse_timeout(args[i]) {
+                .Ok(t) => timeout_sec = .Some(t),
+                .Err(msg) => return .Err(msg),
+            }
+            i = i + 1
             continue
         }
         if a.starts_with("-") {
             return .Err("unknown flag: $a")
         }
         if listen && port_text != "" {
-            return .Err("listen mode takes a single PORT")
+            return .Err(if unix { "listen mode takes a single unix path" } else { "listen mode takes a single PORT" })
         }
         if !listen && host != "" && port_text != "" {
             return .Err("too many arguments")
@@ -81,43 +1387,165 @@ pub fn parse_args(args: [str]) -> std.Result<(bool, str, u16), str> {
         } else {
             port_text = a.clone()
         }
+        i = i + 1
     }
-    if port_text == "" {
-        return .Err("PORT is required")
+    if keep && !listen {
+        return .Err("-k is only valid with -l")
     }
-    let port_u64 = try {
-        std.num.parse_u64(port_text)?
-    } catch {
-        std.Malformed { .. } => return .Err("invalid port: $port_text"),
-        std.Overflow {} => return .Err("invalid port: $port_text"),
+    if no_stdin && !listen {
+        return .Err("-D is only valid with -l")
     }
-    if port_u64 == 0 || port_u64 > 65535 {
-        return .Err("port must be 1–65535")
+    if timeout_sec is .Some(_) && udp {
+        return .Err("-w is only valid for TCP (omit -u)")
     }
-    if !listen && host == "" {
-        return .Err("HOST is required in client mode")
+    if zero_io && listen {
+        return .Err("-z cannot be used with -l")
     }
-    .Ok((listen, host, port_u64.to_u16()))
+    if help {
+        return .Ok(Config {
+            listen: false,
+            keep: false,
+            udp: false,
+            verbose: false,
+            hex: false,
+            crlf: false,
+            numeric: false,
+            zero_io: false,
+            bind_addr: "",
+            local_port: .None,
+            host: "",
+            port: 0,
+            connect_timeout_sec: .None,
+            idle_sec: .None,
+            quit_after_stdin_sec: .None,
+            unix: false,
+            unix_path: "",
+            proxy_host: "",
+            proxy_port: .None,
+            help: true,
+            no_stdin: false,
+        })
+    }
+    if unix && udp {
+        return .Err("-U is only valid for stream (TCP/unix) sockets (omit -u)")
+    }
+    if unix && proxy_host != "" {
+        return .Err("-X/--proxy cannot be used with -U")
+    }
+    if proxy_host != "" && listen {
+        return .Err("-X/--proxy is client-only")
+    }
+    if proxy_host != "" && udp {
+        return .Err("-X/--proxy is TCP-only (omit -u)")
+    }
+    if unix {
+        if unix_path == "" {
+            if listen && port_text != "" {
+                unix_path = port_text.clone()
+            } else if !listen && host != "" && port_text == "" {
+                unix_path = host.clone()
+            } else if port_text != "" && host == "" {
+                unix_path = port_text.clone()
+            }
+        }
+        if unix_path == "" {
+            return .Err("unix socket path required (-U PATH)")
+        }
+        if !listen && host != "" && port_text != "" {
+            return .Err("unix client takes one path")
+        }
+    }
+    let port_u16 = 0u16
+    if !unix {
+        if port_text == "" {
+            return .Err("PORT is required")
+        }
+        let port_u64 = try {
+            std.num.parse_u64(port_text)?
+        } catch {
+            std.Malformed { .. } => return .Err("invalid port: $port_text"),
+            std.Overflow {} => return .Err("invalid port: $port_text"),
+        }
+        if port_u64 == 0 || port_u64 > 65535 {
+            return .Err("port must be 1–65535")
+        }
+        port_u16 = port_u64.to_u16()
+        if !listen && host == "" {
+            return .Err("HOST is required in client mode")
+        }
+        if proxy_host != "" && host == "" {
+            return .Err("HOST is required when using -X/--proxy")
+        }
+    }
+    .Ok(Config {
+        listen: listen,
+        keep: keep,
+        udp: udp,
+        verbose: verbose,
+        hex: hex,
+        crlf: crlf,
+        numeric: numeric,
+        zero_io: zero_io,
+        bind_addr: bind_addr,
+        local_port: local_port,
+        host: host.clone(),
+        port: port_u16,
+        connect_timeout_sec: timeout_sec,
+        idle_sec: idle_sec,
+        quit_after_stdin_sec: quit_sec,
+        unix: unix,
+        unix_path: unix_path.clone(),
+        proxy_host: proxy_host.clone(),
+        proxy_port: proxy_port,
+        help: false,
+        no_stdin: no_stdin,
+    })
 }
 
 pub fn usage() -> str {
-    "usage: hello [-l] [HOST] PORT\n  client:  hello 127.0.0.1 8080\n  listen:  hello -l 8080\n"
+    "usage: bnc [OPTIONS] [HOST] PORT | -U PATH\n  -l/-k     listen (keep open)\n  -U PATH   UNIX domain socket (client or with -l)\n  -u        UDP\n  -n        numeric (no DNS)\n  -z        scan: connect only, no I/O (exit 0 if open)\n  -X HOST[:PORT]  HTTP CONNECT proxy (client TCP, default port 8080)\n  -s ADDR   bind address / source IP\n  -p PORT   source port (client)\n  -w SEC    TCP connect timeout\n  -q SEC    wait after stdin EOF before closing (0 ok)\n  -i SEC    idle session timeout (no traffic)\n  -C        send LF as CRLF; show CR+LF as LF\n  -v/-x     verbose / hex dump (stderr)\n  -h        this help\n  -D        never read stdin (listen); auto when stdin is not a tty\n"
 }
 
-pub fn run(args: [str]) -> u8 needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run(args: [str]) -> u8 needs { std.sys.Dns, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } {
     match parse_args(args) {
-        .Ok(pair) => {
-            let (listen, host, port) = pair
+        .Ok(cfg) => {
+            if cfg.help {
+                try {
+                    std.sys.Stdio.write_out("${usage()}\n")?
+                } catch {
+                    std.sys.IoError { .. } => return 1,
+                }
+                return 0
+            }
+            let trace = Trace { verbose: cfg.verbose, hex: cfg.hex, crlf: cfg.crlf }
             try {
-                if listen {
-                    listen_on(port)?
+                if cfg.unix {
+                    if cfg.listen {
+                        unix_listen_on(cfg, trace)?
+                    } else {
+                        unix_client(cfg, trace)?
+                    }
+                } else if cfg.udp {
+                    if cfg.listen {
+                        udp_listen_on(cfg, trace)?
+                    } else {
+                        udp_connect(cfg, trace)?
+                    }
+                } else if cfg.listen {
+                    listen_on(cfg, trace)?
+                } else if cfg.proxy_host != "" {
+                    connect_via_proxy(cfg, trace)?
                 } else {
-                    connect(host, port)?
+                    connect(cfg, trace)?
                 }
                 0
             } catch {
                 std.sys.IoError { path, kind } => {
                     std.sys.Stdio.eprintln("hello: $kind $path")
+                    1
+                },
+                std.sys.DnsError.InvalidHost { host } | std.sys.DnsError.NotFound { host } | std.sys.DnsError.TemporaryFailure { host } | std.sys.DnsError.ServerFailure { host } | std.sys.DnsError.OutOfMemory { host } | std.sys.DnsError.Platform { host, code: _ } => {
+                    std.sys.Stdio.eprintln("hello: dns: $host")
                     1
                 },
                 std.Malformed { .. } => 1,
@@ -139,25 +1567,265 @@ pub fn main() -> u8 {
 
 test "parse client args" {
     match parse_args(["127.0.0.1", "9"]) {
-        .Ok(p) => {
-            assert p.0 == false
-            assert p.1 == "127.0.0.1"
-            assert p.2 == 9
+        .Ok(cfg) => {
+            assert cfg.listen == false
+            assert cfg.host == "127.0.0.1"
+            assert cfg.port == 9
         },
         .Err(_) => assert false,
     }
 }
 
-test "parse listen args" {
-    match parse_args(["-l", "8080"]) {
-        .Ok(p) => {
-            assert p.0 == true
-            assert p.2 == 8080
+test "parse listen keep and timeout" {
+    match parse_args(["-l", "-k", "-w", "10", "8080"]) {
+        .Ok(cfg) => {
+            assert cfg.listen == true
+            assert cfg.keep == true
+            assert cfg.connect_timeout_sec == .Some(10)
+            assert cfg.port == 8080
         },
         .Err(_) => assert false,
     }
 }
 
-test "rejects client without host" {
-    assert parse_args(["80"]) is .Err(_)
+test "rejects -k without listen" {
+    assert parse_args(["-k", "80"]) is .Err(_)
+}
+
+test "parse udp listen" {
+    match parse_args(["-u", "-l", "5353"]) {
+        .Ok(cfg) => {
+            assert cfg.udp == true
+            assert cfg.listen == true
+            assert cfg.port == 5353
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "rejects -w with udp" {
+    assert parse_args(["-u", "-w", "3", "127.0.0.1", "53"]) is .Err(_)
+}
+
+test "parse verbose and hex flags" {
+    match parse_args(["-vx", "127.0.0.1", "9"]) {
+        .Ok(cfg) => {
+            assert cfg.listen == false
+            assert cfg.verbose == true
+            assert cfg.hex == true
+            assert cfg.port == 9
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "byte_hex encodes" {
+    assert byte_hex(0x41) == "41"
+    assert byte_hex(10) == "0a"
+}
+
+test "parse scan and numeric" {
+    match parse_args(["-nz", "127.0.0.1", "22"]) {
+        .Ok(cfg) => {
+            assert cfg.numeric == true
+            assert cfg.zero_io == true
+            assert cfg.port == 22
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "rejects scan with listen" {
+    assert parse_args(["-lz", "8080"]) is .Err(_)
+}
+
+test "parse quit delay allows zero" {
+    match parse_args(["-q", "0", "127.0.0.1", "9"]) {
+        .Ok(cfg) => assert cfg.quit_after_stdin_sec == .Some(0),
+        .Err(_) => assert false,
+    }
+}
+
+test "parse idle timeout and source bind" {
+    match parse_args(["-i", "30", "-w", "5", "-s", "10.0.0.1", "-p", "4000", "example.com", "443"]) {
+        .Ok(cfg) => {
+            assert cfg.idle_sec == .Some(30)
+            assert cfg.connect_timeout_sec == .Some(5)
+            assert cfg.bind_addr == "10.0.0.1"
+            assert cfg.local_port == .Some(4000)
+            assert cfg.host == "example.com"
+            assert cfg.port == 443
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "crlf encode and decode" {
+    let raw = std.bytes.Bytes.from_vec(std.bytes.of_str("a\nb\r\nc\n"))
+    let out = std.bytes.Bytes.with_capacity(16)
+    encode_crlf(mut out, raw.view_of(), raw.len())
+    assert out.to_str()? == "a\r\nb\r\nc\r\n"
+    let plain = std.bytes.Bytes.with_capacity(16)
+    decode_crlf(mut plain, out.view_of(), out.len())
+    assert plain.to_str()? == "a\nb\nc\n"
+}
+
+test "parse crlf flag" {
+    match parse_args(["-C", "127.0.0.1", "9"]) {
+        .Ok(cfg) => assert cfg.crlf == true,
+        .Err(_) => assert false,
+    }
+}
+
+test "parse unix client path" {
+    match parse_args(["-U", "/tmp/foo.sock"]) {
+        .Ok(cfg) => {
+            assert cfg.unix == true
+            assert cfg.unix_path == "/tmp/foo.sock"
+            assert cfg.listen == false
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse unix listen" {
+    match parse_args(["-lU", "/tmp/bar.sock"]) {
+        .Ok(cfg) => {
+            assert cfg.listen == true
+            assert cfg.unix == true
+            assert cfg.unix_path == "/tmp/bar.sock"
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse proxy host port" {
+    match parse_args(["-X", "proxy:3128", "example.com", "443"]) {
+        .Ok(cfg) => {
+            assert cfg.proxy_host == "proxy"
+            assert cfg.proxy_port == .Some(3128)
+            assert cfg.host == "example.com"
+            assert cfg.port == 443
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "parse_host_port default" {
+    match parse_host_port("squid", PROXY_DEFAULT_PORT) {
+        .Ok((h, p)) => {
+            assert h == "squid"
+            assert p == PROXY_DEFAULT_PORT
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "rejects unix with udp" {
+    assert parse_args(["-u", "-U", "/x", "127.0.0.1", "1"]) is .Err(_)
+}
+
+test "rejects proxy on listen" {
+    assert parse_args(["-l", "-X", "p:8080", "9000"]) is .Err(_)
+}
+
+test "parse no stdin on listen" {
+    match parse_args(["-lD", "8080"]) {
+        .Ok(cfg) => {
+            assert cfg.listen == true
+            assert cfg.no_stdin == true
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "rejects no stdin without listen" {
+    assert parse_args(["-D", "127.0.0.1", "9"]) is .Err(_)
+}
+
+test "udp listen idle stops when no peer and stdin skipped" {
+    let cfg = Config {
+        listen: true,
+        keep: true,
+        udp: true,
+        verbose: false,
+        hex: false,
+        crlf: false,
+        numeric: false,
+        zero_io: false,
+        bind_addr: "0.0.0.0",
+        local_port: .None,
+        host: "",
+        port: 5353,
+        connect_timeout_sec: .None,
+        idle_sec: .Some(2),
+        quit_after_stdin_sec: .None,
+        unix: false,
+        unix_path: "",
+        proxy_host: "",
+        proxy_port: .None,
+        help: false,
+        no_stdin: true,
+    }
+    assert udp_listen_stop_after_idle_no_peer(cfg, false, true)
+    assert !udp_listen_stop_after_idle_no_peer(cfg, true, true)
+    assert !udp_listen_stop_after_idle_no_peer(cfg, false, false)
+}
+
+test "skip stdin when flagged" {
+    provide { std.sys.Host } {
+    let cfg = Config {
+        listen: true,
+        keep: false,
+        udp: false,
+        verbose: false,
+        hex: false,
+        crlf: false,
+        numeric: false,
+        zero_io: false,
+        bind_addr: "",
+        local_port: .None,
+        host: "",
+        port: 8080,
+        connect_timeout_sec: .None,
+        idle_sec: .None,
+        quit_after_stdin_sec: .None,
+        unix: false,
+        unix_path: "",
+        proxy_host: "",
+        proxy_port: .None,
+        help: false,
+        no_stdin: true,
+    }
+    assert skip_stdin_relay(cfg) == true
+    }
+}
+
+test "secs_to_ns converts" {
+    assert secs_to_ns(2) == 2_000_000_000
+}
+
+test "next_wait_ns caps by quit deadline" {
+    let idle = 60u64
+    let now = std.perf.now_ns()
+    let deadline = now + 500_000_000
+    match next_wait_ns(idle, .Some(deadline)) {
+        .Some(ns) => assert ns <= 500_000_000,
+        .None => assert false,
+    }
+}
+
+priv fn seed_svc_local() needs { std.sys.DnsTable } {
+    let ips = Vec.with_capacity(1)
+    ips.push("10.0.0.2")
+    std.sys.DnsTable.set("svc.local", ips)
+}
+
+test "resolve uses dns when not an ip literal" {
+    provide { std.sys.Dns.Memory } {
+        seed_svc_local()
+        let addrs = resolve_socket_addrs("svc.local", 443)?
+        assert addrs.len() == 1
+        assert addrs[0].port() == 443
+    }
 }
